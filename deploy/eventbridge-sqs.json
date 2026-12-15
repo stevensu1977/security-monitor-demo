@@ -1,0 +1,610 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Deliver regional AWS security events to encrypted SQS for the Rust monitor.",
+  "Transform": "AWS::LanguageExtensions",
+  "Parameters": {
+    "RuntimeRoleName": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "[A-Za-z0-9_+=,.@-]{0,64}",
+      "Description": "Existing EC2 IAM role that consumes this regional queue."
+    },
+    "AlarmTopicArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional existing regional SNS topic for CloudWatch alarm notifications."
+    },
+    "ForwardSecurityHubFindings": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": ["true", "false"],
+      "Description": "Forward AWS Security Hub V2 findings to the event queue in this region."
+    }
+  },
+  "Conditions": {
+    "AttachRuntimePolicy": {
+      "Fn::Not": [{"Fn::Equals": [{"Ref": "RuntimeRoleName"}, ""]}]
+    },
+    "NotifyOnAlarm": {
+      "Fn::Not": [{"Fn::Equals": [{"Ref": "AlarmTopicArn"}, ""]}]
+    },
+    "ForwardSecurityHub": {"Fn::Equals": [{"Ref": "ForwardSecurityHubFindings"}, "true"]}
+  },
+  "Resources": {
+    "QueueKey": {
+      "Type": "AWS::KMS::Key",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Description": "Encrypt security monitor EventBridge and dead-letter queues.",
+        "EnableKeyRotation": true,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "EnableAccountIAMPermissions",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+                }
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Sid": "AllowEventBridgeToEncryptMessages",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "events.amazonaws.com"
+              },
+              "Action": [
+                "kms:Decrypt",
+                "kms:GenerateDataKey"
+              ],
+              "Resource": "*"
+            }
+          ]
+        }
+      }
+    },
+    "DeadLetterQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "MessageRetentionPeriod": 1209600,
+        "KmsMasterKeyId": {
+          "Fn::GetAtt": [
+            "QueueKey",
+            "Arn"
+          ]
+        }
+      }
+    },
+    "EventQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "ReceiveMessageWaitTimeSeconds": 20,
+        "VisibilityTimeout": 120,
+        "MessageRetentionPeriod": 345600,
+        "RedrivePolicy": {
+          "deadLetterTargetArn": {
+            "Fn::GetAtt": [
+              "DeadLetterQueue",
+              "Arn"
+            ]
+          },
+          "maxReceiveCount": 5
+        },
+        "KmsMasterKeyId": {
+          "Fn::GetAtt": [
+            "QueueKey",
+            "Arn"
+          ]
+        }
+      }
+    },
+    "QueueConsumerPolicy": {
+      "Type": "AWS::IAM::Policy",
+      "Condition": "AttachRuntimePolicy",
+      "Properties": {
+        "PolicyName": {"Fn::Sub": "${AWS::StackName}-${AWS::Region}-sqs-consumer"},
+        "Roles": [{"Ref": "RuntimeRoleName"}],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage"],
+              "Resource": {"Fn::GetAtt": ["EventQueue", "Arn"]}
+            },
+            {
+              "Effect": "Allow",
+              "Action": "kms:Decrypt",
+              "Resource": {"Fn::GetAtt": ["QueueKey", "Arn"]}
+            }
+          ]
+        }
+      }
+    },
+    "SensitiveCloudTrailRule": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "Description": "eventbridge-cloudtrail-sensitive",
+        "State": "ENABLED",
+        "EventPattern": {
+          "source": [
+            "aws.cloudtrail",
+            "aws.guardduty",
+            "aws.iam",
+            "aws.s3",
+            "aws.kms"
+          ],
+          "detail-type": [
+            "AWS API Call via CloudTrail"
+          ],
+          "detail": {
+            "$or": [
+              {
+                "eventName": [
+                  "UpdateTrail",
+                  "PutEventSelectors",
+                  "UpdateDetector",
+                  "CreateAccessKey",
+                  "CreateLoginProfile",
+                  "DeactivateMFADevice",
+                  "UpdateAssumeRolePolicy",
+                  "AttachRolePolicy",
+                  "AttachUserPolicy",
+                  "PutRolePolicy",
+                  "PutUserPolicy",
+                  "CreatePolicyVersion",
+                  "SetDefaultPolicyVersion",
+                  "PutBucketPolicy",
+                  "DeleteBucketPolicy",
+                  "PutBucketAcl",
+                  "PutBucketPublicAccessBlock",
+                  "DeleteBucketPublicAccessBlock",
+                  "PutPublicAccessBlock",
+                  "DeletePublicAccessBlock",
+                  "PutBucketVersioning",
+                  "PutObjectLockConfiguration",
+                  "PutBucketObjectLockConfiguration",
+                  "DisableKey",
+                  "ScheduleKeyDeletion",
+                  "PutKeyPolicy"
+                ]
+              },
+              {
+                "eventName": ["StopLogging", "DeleteTrail", "DeleteDetector"],
+                "errorCode": [{"exists": true}]
+              }
+            ]
+          }
+        },
+        "Targets": [
+          {
+            "Id": "SecurityMonitorSqs",
+            "Arn": {
+              "Fn::GetAtt": [
+                "EventQueue",
+                "Arn"
+              ]
+            },
+            "RetryPolicy": {
+              "MaximumEventAgeInSeconds": 86400,
+              "MaximumRetryAttempts": 24
+            },
+            "DeadLetterConfig": {
+              "Arn": {
+                "Fn::GetAtt": [
+                  "DeadLetterQueue",
+                  "Arn"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "SecurityControlsDisabledRule": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "Description": "Successful actions that stop CloudTrail or GuardDuty monitoring.",
+        "State": "ENABLED",
+        "EventPattern": {
+          "source": ["aws.cloudtrail", "aws.guardduty"],
+          "detail-type": ["AWS API Call via CloudTrail"],
+          "detail": {
+            "errorCode": [{"exists": false}],
+            "$or": [
+              {
+                "eventSource": ["cloudtrail.amazonaws.com"],
+                "eventName": ["StopLogging", "DeleteTrail"]
+              },
+              {
+                "eventSource": ["guardduty.amazonaws.com"],
+                "eventName": ["DeleteDetector"]
+              },
+              {
+                "eventSource": ["guardduty.amazonaws.com"],
+                "eventName": ["UpdateDetector"],
+                "requestParameters": {"enable": [false]}
+              }
+            ]
+          }
+        },
+        "Targets": [
+          {
+            "Id": "SecurityMonitorSqs",
+            "Arn": {
+              "Fn::GetAtt": [
+                "EventQueue",
+                "Arn"
+              ]
+            },
+            "RetryPolicy": {
+              "MaximumEventAgeInSeconds": 86400,
+              "MaximumRetryAttempts": 24
+            },
+            "DeadLetterConfig": {
+              "Arn": {
+                "Fn::GetAtt": [
+                  "DeadLetterQueue",
+                  "Arn"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "FailedConsoleLoginRule": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "Description": "eventbridge-console-login-failed",
+        "State": "ENABLED",
+        "EventPattern": {
+          "source": [
+            "aws.signin"
+          ],
+          "detail-type": [
+            "AWS Console Sign In via CloudTrail"
+          ],
+          "detail": {
+            "responseElements": {
+              "ConsoleLogin": [
+                "Failure"
+              ]
+            }
+          }
+        },
+        "Targets": [
+          {
+            "Id": "SecurityMonitorSqs",
+            "Arn": {
+              "Fn::GetAtt": [
+                "EventQueue",
+                "Arn"
+              ]
+            },
+            "RetryPolicy": {
+              "MaximumEventAgeInSeconds": 86400,
+              "MaximumRetryAttempts": 24
+            },
+            "DeadLetterConfig": {
+              "Arn": {
+                "Fn::GetAtt": [
+                  "DeadLetterQueue",
+                  "Arn"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "HighGuardDutyRule": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "Description": "eventbridge-guardduty-high",
+        "State": "ENABLED",
+        "EventPattern": {
+          "source": [
+            "aws.guardduty"
+          ],
+          "detail-type": [
+            "GuardDuty Finding"
+          ],
+          "detail": {
+            "severity": [
+              {
+                "numeric": [
+                  ">=",
+                  7
+                ]
+              }
+            ]
+          }
+        },
+        "Targets": [
+          {
+            "Id": "SecurityMonitorSqs",
+            "Arn": {
+              "Fn::GetAtt": [
+                "EventQueue",
+                "Arn"
+              ]
+            },
+            "RetryPolicy": {
+              "MaximumEventAgeInSeconds": 86400,
+              "MaximumRetryAttempts": 24
+            },
+            "DeadLetterConfig": {
+              "Arn": {
+                "Fn::GetAtt": [
+                  "DeadLetterQueue",
+                  "Arn"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "RootConsoleLoginRule": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "Description": "Successful root sign-in to the AWS console.",
+        "State": "ENABLED",
+        "EventPattern": {
+          "source": ["aws.signin"],
+          "detail-type": ["AWS Console Sign In via CloudTrail"],
+          "detail": {
+            "eventName": ["ConsoleLogin"],
+            "userIdentity": {"type": ["Root"]},
+            "responseElements": {"ConsoleLogin": ["Success"]}
+          }
+        },
+        "Targets": [
+          {
+            "Id": "SecurityMonitorSqs",
+            "Arn": {"Fn::GetAtt": ["EventQueue", "Arn"]},
+            "RetryPolicy": {"MaximumEventAgeInSeconds": 86400, "MaximumRetryAttempts": 24},
+            "DeadLetterConfig": {"Arn": {"Fn::GetAtt": ["DeadLetterQueue", "Arn"]}}
+          }
+        ]
+      }
+    },
+    "SecurityHubFindingsRule": {
+      "Type": "AWS::Events::Rule",
+      "Condition": "ForwardSecurityHub",
+      "Properties": {
+        "Description": "Deliver regional AWS Security Hub V2 findings.",
+        "EventPattern": {
+          "source": ["aws.securityhub"],
+          "detail-type": ["Findings Imported V2"]
+        },
+        "State": "ENABLED",
+        "Targets": [
+          {
+            "Id": "SecurityMonitorSqs",
+            "Arn": {"Fn::GetAtt": ["EventQueue", "Arn"]},
+            "RetryPolicy": {"MaximumEventAgeInSeconds": 86400, "MaximumRetryAttempts": 24},
+            "DeadLetterConfig": {"Arn": {"Fn::GetAtt": ["DeadLetterQueue", "Arn"]}}
+          }
+        ]
+      }
+    },
+    "EventQueuePolicy": {
+      "Type": "AWS::SQS::QueuePolicy",
+      "Properties": {
+        "Queues": [
+          {
+            "Ref": "EventQueue"
+          },
+          {
+            "Ref": "DeadLetterQueue"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowOnlyStackEventRules",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "events.amazonaws.com"
+              },
+              "Action": "sqs:SendMessage",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "EventQueue",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::GetAtt": [
+                    "DeadLetterQueue",
+                    "Arn"
+                  ]
+                }
+              ],
+              "Condition": {
+                "ArnEquals": {
+                  "aws:SourceArn": [
+                    {
+                      "Fn::GetAtt": [
+                        "SensitiveCloudTrailRule",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "FailedConsoleLoginRule",
+                        "Arn"
+                      ]
+                    },
+                    {
+                      "Fn::GetAtt": [
+                        "HighGuardDutyRule",
+                        "Arn"
+                      ]
+                    },
+                    {"Fn::GetAtt": ["SecurityControlsDisabledRule", "Arn"]},
+                    {"Fn::GetAtt": ["RootConsoleLoginRule", "Arn"]},
+                    {"Fn::If": ["ForwardSecurityHub", {"Fn::GetAtt": ["SecurityHubFindingsRule", "Arn"]}, {"Ref": "AWS::NoValue"}]}
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "QueueBacklogAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "A security event has waited in the SQS queue for five minutes.",
+        "Namespace": "AWS/SQS",
+        "MetricName": "ApproximateAgeOfOldestMessage",
+        "Dimensions": [{"Name": "QueueName", "Value": {"Fn::GetAtt": ["EventQueue", "QueueName"]}}],
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "Threshold": 300,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": {"Fn::If": ["NotifyOnAlarm", [{"Ref": "AlarmTopicArn"}], {"Ref": "AWS::NoValue"}]}
+      }
+    },
+    "DeadLetterQueueAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "The security monitor dead-letter queue has messages to investigate.",
+        "Namespace": "AWS/SQS",
+        "MetricName": "ApproximateNumberOfMessagesVisible",
+        "Dimensions": [{"Name": "QueueName", "Value": {"Fn::GetAtt": ["DeadLetterQueue", "QueueName"]}}],
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": {"Fn::If": ["NotifyOnAlarm", [{"Ref": "AlarmTopicArn"}], {"Ref": "AWS::NoValue"}]}
+      }
+    },
+    "Fn::ForEach::DeliveryAlarms": [
+      "RuleId",
+      ["SensitiveCloudTrailRule", "SecurityControlsDisabledRule", "FailedConsoleLoginRule", "HighGuardDutyRule", "RootConsoleLoginRule"],
+      {
+        "${RuleId}DeliveryAlarm": {
+          "Type": "AWS::CloudWatch::Alarm",
+          "Properties": {
+            "AlarmDescription": {"Fn::Sub": "EventBridge delivery failed for ${RuleId}."},
+            "EvaluationPeriods": 1,
+            "Threshold": 1,
+            "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+            "TreatMissingData": "notBreaching",
+            "AlarmActions": {"Fn::If": ["NotifyOnAlarm", [{"Ref": "AlarmTopicArn"}], {"Ref": "AWS::NoValue"}]},
+            "Metrics": [
+              {"Id": "delivery", "Expression": "SUM(METRICS())", "ReturnData": true},
+              {
+                "Id": "failed",
+                "MetricStat": {
+                  "Metric": {
+                    "Namespace": "AWS/Events",
+                    "MetricName": "FailedInvocations",
+                    "Dimensions": [{"Name": "RuleName", "Value": {"Ref": {"Fn::Sub": "${RuleId}"}}}]
+                  },
+                  "Stat": "Sum",
+                  "Period": 60
+                },
+                "ReturnData": false
+              },
+              {
+                "Id": "dlq_failed",
+                "MetricStat": {
+                  "Metric": {
+                    "Namespace": "AWS/Events",
+                    "MetricName": "InvocationsFailedToBeSentToDlq",
+                    "Dimensions": [{"Name": "RuleName", "Value": {"Ref": {"Fn::Sub": "${RuleId}"}}}]
+                  },
+                  "Stat": "Sum",
+                  "Period": 60
+                },
+                "ReturnData": false
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "Fn::ForEach::PriorityAlarms": [
+      "RuleId",
+      ["SecurityControlsDisabledRule", "HighGuardDutyRule", "RootConsoleLoginRule"],
+      {
+        "${RuleId}MatchAlarm": {
+          "Type": "AWS::CloudWatch::Alarm",
+          "Properties": {
+            "AlarmDescription": {"Fn::Sub": "A security event matched ${RuleId}."},
+            "Namespace": "AWS/Events",
+            "MetricName": "MatchedEvents",
+            "Dimensions": [{"Name": "RuleName", "Value": {"Ref": {"Fn::Sub": "${RuleId}"}}}],
+            "Statistic": "Sum",
+            "Period": 60,
+            "EvaluationPeriods": 1,
+            "Threshold": 1,
+            "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+            "TreatMissingData": "notBreaching",
+            "AlarmActions": {"Fn::If": ["NotifyOnAlarm", [{"Ref": "AlarmTopicArn"}], {"Ref": "AWS::NoValue"}]}
+          }
+        }
+      }
+    ],
+    "FailedConsoleLoginBurstAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "At least five failed AWS console sign-ins in one five-minute period in this region.",
+        "Namespace": "AWS/Events",
+        "MetricName": "MatchedEvents",
+        "Dimensions": [{"Name": "RuleName", "Value": {"Ref": "FailedConsoleLoginRule"}}],
+        "Statistic": "Sum",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 5,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": {"Fn::If": ["NotifyOnAlarm", [{"Ref": "AlarmTopicArn"}], {"Ref": "AWS::NoValue"}]}
+      }
+    }
+  },
+  "Outputs": {
+    "EventQueueUrl": {
+      "Value": {
+        "Ref": "EventQueue"
+      }
+    },
+    "EventQueueArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "EventQueue",
+          "Arn"
+        ]
+      }
+    },
+    "DeadLetterQueueUrl": {
+      "Value": {
+        "Ref": "DeadLetterQueue"
+      }
+    },
+    "QueueKeyArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "QueueKey",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

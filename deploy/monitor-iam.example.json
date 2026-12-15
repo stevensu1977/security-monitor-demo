@@ -1,0 +1,126 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadCloudTrailAndGuardDuty",
+      "Effect": "Allow",
+      "Action": [
+        "cloudtrail:LookupEvents",
+        "cloudtrail:DescribeTrails",
+        "cloudtrail:GetTrailStatus",
+        "guardduty:ListDetectors",
+        "guardduty:ListFindings",
+        "guardduty:GetFindings"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadSecurityHubFindings",
+      "Effect": "Allow",
+      "Action": "securityhub:GetFindings",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ViewIamCredentialReport",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetCredentialReport",
+        "iam:GenerateCredentialReport"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadIamUserAccessKeyCreationTimes",
+      "Effect": "Allow",
+      "Action": "iam:ListAccessKeys",
+      "Resource": "arn:aws:iam::ACCOUNT:user/*"
+    },
+    {
+      "Sid": "ConsumeEventBridgeQueue",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage"
+      ],
+      "Resource": "arn:aws:sqs:REGION:ACCOUNT:QUEUE"
+    },
+    {
+      "Sid": "DecryptEventBridgeQueueMessages",
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/QUEUE_KEY_ID"
+    },
+    {
+      "Sid": "RunQueriesInDedicatedWorkgroup",
+      "Effect": "Allow",
+      "Action": [
+        "athena:StartQueryExecution",
+        "athena:GetQueryExecution",
+        "athena:GetQueryResults",
+        "athena:StopQueryExecution"
+      ],
+      "Resource": "arn:aws:athena:REGION:ACCOUNT:workgroup/WORKGROUP"
+    },
+    {
+      "Sid": "ReadTrailTableMetadata",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetDatabase",
+        "glue:GetTable",
+        "glue:GetPartition",
+        "glue:GetPartitions",
+        "glue:BatchGetPartition"
+      ],
+      "Resource": [
+        "arn:aws:glue:REGION:ACCOUNT:catalog",
+        "arn:aws:glue:REGION:ACCOUNT:database/DATABASE",
+        "arn:aws:glue:REGION:ACCOUNT:table/DATABASE/TABLE"
+      ]
+    },
+    {
+      "Sid": "ReadTrailBucketLocation",
+      "Effect": "Allow",
+      "Action": "s3:GetBucketLocation",
+      "Resource": "arn:aws:s3:::TRAIL_BUCKET"
+    },
+    {
+      "Sid": "ListTrailLogPrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::TRAIL_BUCKET",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "TRAIL_PREFIX",
+            "TRAIL_PREFIX/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ReadTrailLogs",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::TRAIL_BUCKET/TRAIL_PREFIX/*"
+    },
+    {
+      "Sid": "AthenaResultBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetBucketLocation",
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::RESULT_BUCKET"
+    },
+    {
+      "Sid": "AthenaResultPrefix",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": "arn:aws:s3:::RESULT_BUCKET/RESULT_PREFIX/*"
+    }
+  ]
+}
